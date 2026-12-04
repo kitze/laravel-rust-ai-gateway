@@ -1,7 +1,7 @@
 <!-- readme-sync:repo:start -->
 # laravel\-rust\-ai\-gateway
 
-Multi\-provider AI chat gateway for Laravel for Rust: curated OpenAI/Anthropic/Gemini/Mistral/Groq catalog, normalized `IntelligenceLevel` reasoning options, BYOK key resolver, async streaming client, Vercel AI SDK UIMessage SSE formatter, and SQL chat/folder/message repository\.
+Multi\-provider AI chat gateway for Laravel for Rust: curated OpenAI/Anthropic/Gemini/Mistral/Groq catalog, normalized IntelligenceLevel reasoning options, BYOK key resolver, async streaming client, Vercel AI SDK UIMessage SSE formatter, and SQL chat/folder/message repository\.
 <!-- readme-sync:repo:end -->
 
 <!-- readme-sync:header:start -->
