@@ -1,0 +1,25 @@
+[package]
+name = "laravel-rust-ai-gateway"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+authors = ["Kitze <kitze@kitze.io>"]
+repository = "https://github.com/kitze/laravel-rust-ai-gateway"
+readme = "README.md"
+description = "Multi-provider AI chat gateway for Laravel for Rust: curated OpenAI/Anthropic/Gemini/Mistral/Groq catalog, normalized IntelligenceLevel reasoning options, BYOK key resolver, async streaming client, Vercel AI SDK UIMessage SSE formatter, and SQL chat/folder/message repository."
+keywords = ["laravel", "ai", "llm", "sse", "vercel-ai-sdk"]
+categories = ["web-programming", "api-bindings"]
+
+[dependencies]
+futures-util = "0.3"
+laravel-rust = { version = "0.2.0", default-features = false, features = ["database"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
