@@ -211,13 +211,18 @@ where
 pub struct UiMessageAccumulator {
     pub message_id: Option<String>,
     pub finish_reason: Option<String>,
-    reasoning_order: Vec<String>,
+    part_order: Vec<AccumulatedPartRef>,
     reasoning_buffers: BTreeMap<String, String>,
-    text_order: Vec<String>,
     text_buffers: BTreeMap<String, String>,
-    tool_order: Vec<String>,
     tools: BTreeMap<String, AccumulatedToolPart>,
     approvals: Vec<ToolApprovalMetadata>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AccumulatedPartRef {
+    Reasoning(String),
+    Tool(String),
+    Text(String),
 }
 
 #[derive(Debug, Clone)]
@@ -229,6 +234,7 @@ struct AccumulatedToolPart {
     error_text: Option<String>,
     denied: bool,
     approval_id: Option<String>,
+    approval_decision: Option<(bool, Option<String>)>,
 }
 
 impl UiMessageAccumulator {
@@ -248,13 +254,13 @@ impl UiMessageAccumulator {
             }
             UiMessageChunk::ReasoningStart { id } => {
                 if !self.reasoning_buffers.contains_key(id) {
-                    self.reasoning_order.push(id.clone());
+                    self.part_order.push(AccumulatedPartRef::Reasoning(id.clone()));
                     self.reasoning_buffers.insert(id.clone(), String::new());
                 }
             }
             UiMessageChunk::ReasoningDelta { id, delta } => {
                 if !self.reasoning_buffers.contains_key(id) {
-                    self.reasoning_order.push(id.clone());
+                    self.part_order.push(AccumulatedPartRef::Reasoning(id.clone()));
                     self.reasoning_buffers.insert(id.clone(), String::new());
                 }
                 if let Some(buf) = self.reasoning_buffers.get_mut(id) {
@@ -263,13 +269,13 @@ impl UiMessageAccumulator {
             }
             UiMessageChunk::TextStart { id } => {
                 if !self.text_buffers.contains_key(id) {
-                    self.text_order.push(id.clone());
+                    self.part_order.push(AccumulatedPartRef::Text(id.clone()));
                     self.text_buffers.insert(id.clone(), String::new());
                 }
             }
             UiMessageChunk::TextDelta { id, delta } => {
                 if !self.text_buffers.contains_key(id) {
-                    self.text_order.push(id.clone());
+                    self.part_order.push(AccumulatedPartRef::Text(id.clone()));
                     self.text_buffers.insert(id.clone(), String::new());
                 }
                 if let Some(buf) = self.text_buffers.get_mut(id) {
@@ -283,7 +289,8 @@ impl UiMessageAccumulator {
                 ..
             } => {
                 if !self.tools.contains_key(tool_call_id) {
-                    self.tool_order.push(tool_call_id.clone());
+                    self.part_order
+                        .push(AccumulatedPartRef::Tool(tool_call_id.clone()));
                 }
                 self.tools.insert(
                     tool_call_id.clone(),
@@ -295,6 +302,31 @@ impl UiMessageAccumulator {
                         error_text: None,
                         denied: false,
                         approval_id: None,
+                        approval_decision: None,
+                    },
+                );
+            }
+            UiMessageChunk::ToolInputError {
+                tool_call_id,
+                tool_name,
+                input,
+                error_text,
+            } => {
+                if !self.tools.contains_key(tool_call_id) {
+                    self.part_order
+                        .push(AccumulatedPartRef::Tool(tool_call_id.clone()));
+                }
+                self.tools.insert(
+                    tool_call_id.clone(),
+                    AccumulatedToolPart {
+                        tool_call_id: tool_call_id.clone(),
+                        tool_name: tool_name.clone(),
+                        input: input.clone(),
+                        output: None,
+                        error_text: Some(error_text.clone()),
+                        denied: false,
+                        approval_id: None,
+                        approval_decision: None,
                     },
                 );
             }
@@ -339,6 +371,11 @@ impl UiMessageAccumulator {
                         meta.reason = reason.clone();
                     }
                 }
+                for tool in self.tools.values_mut() {
+                    if tool.approval_id.as_deref() == Some(approval_id.as_str()) {
+                        tool.approval_decision = Some((*approved, reason.clone()));
+                    }
+                }
             }
             UiMessageChunk::ToolOutputAvailable {
                 tool_call_id,
@@ -370,61 +407,74 @@ impl UiMessageAccumulator {
     }
 
     /// Builds Vercel AI SDK compatible UIMessage `parts` JSON array ready to persist in
-    /// `chat_messages.parts`.
+    /// `chat_messages.parts`, preserving original streaming part order.
     #[must_use]
     pub fn to_ui_parts(&self) -> Vec<Value> {
         let mut parts = Vec::new();
-        for id in &self.reasoning_order {
-            if let Some(text) = self.reasoning_buffers.get(id)
-                && !text.is_empty()
-            {
-                parts.push(json!({
-                    "type": "reasoning",
-                    "text": text,
-                    "state": "done",
-                }));
-            }
-        }
-        for id in &self.tool_order {
-            if let Some(tool) = self.tools.get(id) {
-                let state = if tool.denied {
-                    "output-denied"
-                } else if tool.error_text.is_some() {
-                    "output-error"
-                } else if tool.output.is_some() {
-                    "output-available"
-                } else if tool.approval_id.is_some() {
-                    "approval-requested"
-                } else {
-                    "input-available"
-                };
-                let mut part = json!({
-                    "type": format!("tool-{}", tool.tool_name),
-                    "toolCallId": tool.tool_call_id,
-                    "toolName": tool.tool_name,
-                    "state": state,
-                    "input": tool.input,
-                });
-                if let Some(output) = &tool.output {
-                    part["output"] = output.clone();
+        for part_ref in &self.part_order {
+            match part_ref {
+                AccumulatedPartRef::Reasoning(id) => {
+                    if let Some(text) = self.reasoning_buffers.get(id)
+                        && !text.is_empty()
+                    {
+                        parts.push(json!({
+                            "type": "reasoning",
+                            "text": text,
+                            "state": "done",
+                        }));
+                    }
                 }
-                if let Some(error_text) = &tool.error_text {
-                    part["errorText"] = json!(error_text);
+                AccumulatedPartRef::Tool(id) => {
+                    if let Some(tool) = self.tools.get(id) {
+                        let state = if tool.denied {
+                            "output-denied"
+                        } else if tool.error_text.is_some() {
+                            "output-error"
+                        } else if tool.output.is_some() {
+                            "output-available"
+                        } else if tool.approval_decision.is_some() {
+                            "approval-responded"
+                        } else if tool.approval_id.is_some() {
+                            "approval-requested"
+                        } else {
+                            "input-available"
+                        };
+                        let mut part = json!({
+                            "type": format!("tool-{}", tool.tool_name),
+                            "toolCallId": tool.tool_call_id,
+                            "toolName": tool.tool_name,
+                            "state": state,
+                            "input": tool.input,
+                        });
+                        if let Some(output) = &tool.output {
+                            part["output"] = output.clone();
+                        }
+                        if let Some(error_text) = &tool.error_text {
+                            part["errorText"] = json!(error_text);
+                        }
+                        if let Some(approval_id) = &tool.approval_id {
+                            let mut approval = json!({ "id": approval_id });
+                            if let Some((approved, reason)) = &tool.approval_decision {
+                                approval["approved"] = json!(approved);
+                                if let Some(r) = reason {
+                                    approval["reason"] = json!(r);
+                                }
+                            }
+                            part["approval"] = approval;
+                        }
+                        parts.push(part);
+                    }
                 }
-                if let Some(approval_id) = &tool.approval_id {
-                    part["approval"] = json!({ "id": approval_id });
+                AccumulatedPartRef::Text(id) => {
+                    if let Some(text) = self.text_buffers.get(id)
+                        && !text.is_empty()
+                    {
+                        parts.push(json!({
+                            "type": "text",
+                            "text": text,
+                        }));
+                    }
                 }
-                parts.push(part);
-            }
-        }
-        for id in &self.text_order {
-            if let Some(text) = self.text_buffers.get(id)
-                && !text.is_empty()
-            {
-                parts.push(json!({
-                    "type": "text",
-                    "text": text,
-                }));
             }
         }
         parts

@@ -362,12 +362,22 @@ pub fn provider_options_for_intelligence(
             })
         }
         AiProviderId::Anthropic => {
+            if let Some(model) = find_model(provider, model_id)
+                && !model.supports_thinking
+            {
+                return None;
+            }
             let budget = intelligence.thinking_budget_tokens();
             (budget > 0).then_some(ProviderThinkingOptions::Anthropic {
                 budget_tokens: budget,
             })
         }
         AiProviderId::Gemini => {
+            if let Some(model) = find_model(provider, model_id)
+                && !model.supports_thinking
+            {
+                return None;
+            }
             let budget = intelligence.thinking_budget_tokens();
             (budget > 0).then_some(ProviderThinkingOptions::Gemini {
                 thinking_budget: budget,
@@ -503,7 +513,7 @@ pub fn models_for_provider(provider: AiProviderId) -> Vec<ProviderModelDefinitio
                 "gemini-2.0-flash",
                 "Gemini 2.0 Flash",
                 false,
-                &[Standard, Low, Medium, High],
+                &[Standard],
             ),
         ],
         AiProviderId::Mistral => vec![

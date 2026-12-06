@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 
-use crate::catalog::{AiProviderId, IntelligenceLevel, resolve_intelligence_for_model};
+use crate::catalog::{AiProviderId, IntelligenceLevel, find_model, resolve_intelligence_for_model};
 use crate::config::AiGatewayConfig;
 use crate::error::AiGatewayError;
 
@@ -279,6 +279,14 @@ pub async fn resolve_provider(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .filter(|candidate| {
+                    // When auto-selecting a provider, do not send a curated model that explicitly
+                    // belongs to a different provider (e.g. sending "gpt-5.4" to Anthropic).
+                    find_model(provider, candidate).is_some()
+                        || !AiProviderId::ALL
+                            .iter()
+                            .any(|&other| other != provider && find_model(other, candidate).is_some())
+                })
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| config.default_model(provider));
             let intelligence =

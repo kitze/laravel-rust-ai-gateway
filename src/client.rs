@@ -307,9 +307,9 @@ impl AiGatewayClient {
         request: &ChatCompletionRequest,
         api_key: &str,
     ) -> Result<ChatCompletionResponse, AiGatewayError> {
-        validate_request(request, api_key)?;
+        let (model, api_key) = validate_request(request, api_key)?;
 
-        let url = self.endpoint_url(request.provider, &request.model, false);
+        let url = self.endpoint_url(request.provider, model, false);
         let payload = build_provider_payload(request, false);
         let response = self
             .build_http_request(request.provider, &url, api_key, payload)
@@ -324,7 +324,7 @@ impl AiGatewayClient {
             message: format!("invalid JSON response: {err}"),
         })?;
 
-        parse_completion_response(request.provider, &request.model, &body)
+        parse_completion_response(request.provider, model, &body)
     }
 
     /// Executes a streaming chat completion, yielding normalized [`StreamDelta`] items as SSE
@@ -334,10 +334,10 @@ impl AiGatewayClient {
         request: &ChatCompletionRequest,
         api_key: &str,
     ) -> Result<BoxStream<'static, Result<StreamDelta, AiGatewayError>>, AiGatewayError> {
-        validate_request(request, api_key)?;
+        let (model, api_key) = validate_request(request, api_key)?;
 
         let provider = request.provider;
-        let url = self.endpoint_url(provider, &request.model, true);
+        let url = self.endpoint_url(provider, model, true);
         let payload = build_provider_payload(request, true);
         let streamed = self
             .build_http_request(provider, &url, api_key, payload)
@@ -363,6 +363,7 @@ impl AiGatewayClient {
         let output = stream! {
             let mut openai_tools: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
             let mut anthropic_tools: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
+            let mut anthropic_input_tokens: u64 = 0;
             let mut last_finish_reason: Option<String> = None;
 
             while let Some(item) = events.next().await {
@@ -374,13 +375,33 @@ impl AiGatewayClient {
                     }
                 };
                 let data = event.data().trim();
-                if data.is_empty() || data == "[DONE]" {
+                if data.is_empty() {
                     continue;
                 }
+                if data == "[DONE]" {
+                    break;
+                }
 
-                let Ok(value) = serde_json::from_str::<Value>(data) else {
-                    continue;
+                let value = match serde_json::from_str::<Value>(data) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        yield Err(AiGatewayError::ProviderApi {
+                            provider: provider.as_str().to_owned(),
+                            status_code: 502,
+                            message: format!("malformed SSE JSON frame: {err}"),
+                        });
+                        return;
+                    }
                 };
+
+                if let Some(err_msg) = extract_sse_error(provider, &value) {
+                    yield Err(AiGatewayError::ProviderApi {
+                        provider: provider.as_str().to_owned(),
+                        status_code: 502,
+                        message: truncate_body(&err_msg),
+                    });
+                    return;
+                }
 
                 match provider {
                     AiProviderId::OpenAi | AiProviderId::Mistral | AiProviderId::Groq => {
@@ -389,8 +410,21 @@ impl AiGatewayClient {
                         }
                     }
                     AiProviderId::Anthropic => {
-                        for delta in parse_anthropic_sse_chunk(&value, &mut anthropic_tools, &mut last_finish_reason) {
-                            yield Ok(delta);
+                        match parse_anthropic_sse_chunk(
+                            &value,
+                            &mut anthropic_tools,
+                            &mut anthropic_input_tokens,
+                            &mut last_finish_reason,
+                        ) {
+                            Ok(deltas) => {
+                                for delta in deltas {
+                                    yield Ok(delta);
+                                }
+                            }
+                            Err(err) => {
+                                yield Err(err);
+                                return;
+                            }
                         }
                     }
                     AiProviderId::Gemini => {
@@ -403,10 +437,22 @@ impl AiGatewayClient {
 
             // Flush any pending OpenAI-style streamed tool calls once the stream ends.
             for (_, pending) in openai_tools {
-                yield Ok(StreamDelta::ToolCall { call: pending.finish() });
+                match pending.finish(provider) {
+                    Ok(call) => yield Ok(StreamDelta::ToolCall { call }),
+                    Err(err) => {
+                        yield Err(err);
+                        return;
+                    }
+                }
             }
             for (_, pending) in anthropic_tools {
-                yield Ok(StreamDelta::ToolCall { call: pending.finish() });
+                match pending.finish(provider) {
+                    Ok(call) => yield Ok(StreamDelta::ToolCall { call }),
+                    Err(err) => {
+                        yield Err(err);
+                        return;
+                    }
+                }
             }
 
             yield Ok(StreamDelta::Finish { finish_reason: last_finish_reason });
@@ -441,6 +487,7 @@ impl AiGatewayClient {
 
             let mut reasoning_open = false;
             let mut text_open = false;
+            let mut errored = false;
             let mut finish_reason: Option<String> = None;
             let mut usage_meta: Option<TokenUsage> = None;
             let reasoning_part_id = "reasoning-0".to_owned();
@@ -516,9 +563,12 @@ impl AiGatewayClient {
                     }
                     Ok(_) => {}
                     Err(err) => {
+                        tracing::warn!(error = %err, "AI gateway UI stream error");
+                        errored = true;
                         yield UiMessageChunk::Error {
-                            error_text: err.to_string(),
+                            error_text: sanitize_ui_error(&err),
                         };
+                        break;
                     }
                 }
             }
@@ -530,9 +580,21 @@ impl AiGatewayClient {
                 yield UiMessageChunk::TextEnd { id: text_part_id };
             }
 
+            let normalized_finish = if errored {
+                Some("error".to_owned())
+            } else {
+                Some(
+                    finish_reason
+                        .as_deref()
+                        .map(normalize_ui_finish_reason)
+                        .unwrap_or("stop")
+                        .to_owned(),
+                )
+            };
+
             yield UiMessageChunk::FinishStep;
             yield UiMessageChunk::Finish {
-                finish_reason: finish_reason.or_else(|| Some("stop".to_owned())),
+                finish_reason: normalized_finish,
                 message_metadata: usage_meta.map(|usage| json!({ "usage": usage })),
             };
         };
@@ -592,15 +654,49 @@ impl AiGatewayClient {
     }
 }
 
-fn validate_request(request: &ChatCompletionRequest, api_key: &str) -> Result<(), AiGatewayError> {
-    if api_key.trim().is_empty() {
+fn validate_request<'a>(
+    request: &'a ChatCompletionRequest,
+    api_key: &'a str,
+) -> Result<(&'a str, &'a str), AiGatewayError> {
+    let trimmed_key = api_key.trim();
+    if trimmed_key.is_empty() {
         return Err(AiGatewayError::MissingApiKey(
             request.provider.as_str().to_owned(),
         ));
     }
-    if request.model.trim().is_empty() {
+    if !trimmed_key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
         return Err(AiGatewayError::InvalidRequest(
-            "model must not be empty".into(),
+            "api_key must contain only visible ASCII characters without whitespace or control bytes"
+                .into(),
+        ));
+    }
+
+    let trimmed_model = request.model.trim();
+    if trimmed_model.is_empty() || trimmed_model.len() > 128 {
+        return Err(AiGatewayError::InvalidRequest(
+            "model must be 1..=128 bytes".into(),
+        ));
+    }
+    if trimmed_model.contains("..")
+        || trimmed_model.contains('?')
+        || trimmed_model.contains('#')
+        || trimmed_model.contains('\\')
+        || trimmed_model
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(AiGatewayError::InvalidRequest(
+            "model contains invalid characters".into(),
+        ));
+    }
+    if request.provider == AiProviderId::Gemini
+        && !trimmed_model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(AiGatewayError::InvalidRequest(
+            "Gemini model ID must contain only ASCII alphanumeric, '.', '_', or '-' characters"
+                .into(),
         ));
     }
     if request.messages.is_empty() {
@@ -608,7 +704,7 @@ fn validate_request(request: &ChatCompletionRequest, api_key: &str) -> Result<()
             "messages must contain at least one message".into(),
         ));
     }
-    Ok(())
+    Ok((trimmed_model, trimmed_key))
 }
 
 fn check_response_ok(provider: AiProviderId, response: &Response) -> Result<(), AiGatewayError> {
@@ -693,7 +789,14 @@ fn build_openai_payload(
         payload.insert("temperature".into(), json!(temp));
     }
     if let Some(max) = request.max_tokens {
-        payload.insert("max_tokens".into(), json!(max));
+        let uses_max_completion_tokens = request.provider == AiProviderId::OpenAi
+            && (request.model.starts_with('o') || request.model.starts_with("gpt-5"));
+        let key = if uses_max_completion_tokens {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        payload.insert(key.into(), json!(max));
     }
     if !request.tools.is_empty() {
         let tools: Vec<Value> = request
@@ -784,12 +887,18 @@ fn build_anthropic_payload(
         Some(ProviderThinkingOptions::Anthropic { budget_tokens }) => *budget_tokens,
         _ => 0,
     };
-    let min_tokens = if budget > 0 {
-        budget.saturating_add(1_024)
+    let max_tokens = if budget > 0 {
+        let min_for_thinking = budget.saturating_add(1_024);
+        request
+            .max_tokens
+            .unwrap_or(min_for_thinking)
+            .max(min_for_thinking)
     } else {
-        DEFAULT_ANTHROPIC_MAX_TOKENS
+        request
+            .max_tokens
+            .unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS)
+            .max(1)
     };
-    let max_tokens = request.max_tokens.unwrap_or(min_tokens).max(min_tokens);
 
     let mut payload = Map::new();
     payload.insert("model".into(), json!(request.model));
@@ -875,8 +984,12 @@ fn build_gemini_payload(
                 contents.push(json!({ "role": "model", "parts": parts }));
             }
             ChatRole::Tool => {
-                let response_value = serde_json::from_str::<Value>(&msg.content)
-                    .unwrap_or_else(|_| json!({ "result": msg.content }));
+                // Gemini requires `functionResponse.response` to be a JSON object.
+                let response_value = match serde_json::from_str::<Value>(&msg.content) {
+                    Ok(val @ Value::Object(_)) => val,
+                    Ok(other) => json!({ "result": other }),
+                    Err(_) => json!({ "result": msg.content }),
+                };
                 contents.push(json!({
                     "role": "user",
                     "parts": [{
@@ -960,30 +1073,33 @@ fn parse_completion_response(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            let tool_calls = message
+            let mut tool_calls = Vec::new();
+            if let Some(arr) = message
                 .and_then(|m| m.get("tool_calls"))
                 .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| {
-                            let id = item.get("id")?.as_str()?.to_owned();
-                            let func = item.get("function")?;
-                            let name = func.get("name")?.as_str()?.to_owned();
-                            let args_raw = func
-                                .get("arguments")
-                                .and_then(Value::as_str)
-                                .unwrap_or("{}");
-                            let arguments =
-                                serde_json::from_str(args_raw).unwrap_or_else(|_| json!({}));
-                            Some(ToolCall {
-                                id,
-                                name,
-                                arguments,
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            {
+                for item in arr {
+                    let Some(id) = item.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(func) = item.get("function") else {
+                        continue;
+                    };
+                    let Some(name) = func.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let args_raw = func
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let arguments = parse_tool_arguments(provider, args_raw)?;
+                    tool_calls.push(ToolCall {
+                        id: id.to_owned(),
+                        name: name.to_owned(),
+                        arguments,
+                    });
+                }
+            }
             let finish_reason = choice
                 .and_then(|c| c.get("finish_reason"))
                 .and_then(Value::as_str)
@@ -997,7 +1113,7 @@ fn parse_completion_response(
                 let total = u
                     .get("total_tokens")
                     .and_then(Value::as_u64)
-                    .unwrap_or(input + output);
+                    .unwrap_or_else(|| input.saturating_add(output));
                 TokenUsage {
                     input_tokens: input,
                     output_tokens: output,
@@ -1061,7 +1177,7 @@ fn parse_completion_response(
                 TokenUsage {
                     input_tokens: input,
                     output_tokens: output,
-                    total_tokens: input + output,
+                    total_tokens: input.saturating_add(output),
                 }
             });
             Ok(ChatCompletionResponse {
@@ -1121,7 +1237,7 @@ fn parse_completion_response(
                 let total = u
                     .get("totalTokenCount")
                     .and_then(Value::as_u64)
-                    .unwrap_or(input + output);
+                    .unwrap_or_else(|| input.saturating_add(output));
                 TokenUsage {
                     input_tokens: input,
                     output_tokens: output,
@@ -1152,22 +1268,83 @@ struct PartialToolCall {
 }
 
 impl PartialToolCall {
-    fn finish(self) -> ToolCall {
+    fn finish(self, provider: AiProviderId) -> Result<ToolCall, AiGatewayError> {
         let id = if self.id.is_empty() {
             format!("call_{}", Uuid::new_v4().simple())
         } else {
             self.id
         };
-        let arguments = if self.arguments_json.trim().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(&self.arguments_json).unwrap_or_else(|_| json!({}))
-        };
-        ToolCall {
+        let arguments = parse_tool_arguments(provider, &self.arguments_json)?;
+        Ok(ToolCall {
             id,
             name: self.name,
             arguments,
-        }
+        })
+    }
+}
+
+fn parse_tool_arguments(provider: AiProviderId, raw: &str) -> Result<Value, AiGatewayError> {
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(raw).map_err(|err| AiGatewayError::ProviderApi {
+        provider: provider.as_str().to_owned(),
+        status_code: 502,
+        message: format!("invalid tool call arguments JSON: {err}"),
+    })
+}
+
+fn extract_sse_error(provider: AiProviderId, value: &Value) -> Option<String> {
+    if provider == AiProviderId::Anthropic
+        && value.get("type").and_then(Value::as_str) == Some("error")
+    {
+        let err = value.get("error");
+        let msg = err
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .or_else(|| err.and_then(|e| e.get("type")).and_then(Value::as_str))
+            .unwrap_or("Anthropic stream error");
+        return Some(msg.to_owned());
+    }
+    if let Some(err) = value.get("error")
+        && !err.is_null()
+    {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| err.as_str())
+            .unwrap_or("upstream provider stream error");
+        return Some(msg.to_owned());
+    }
+    None
+}
+
+fn sanitize_ui_error(err: &AiGatewayError) -> String {
+    match err {
+        AiGatewayError::ProviderApi {
+            provider,
+            status_code,
+            ..
+        } => format!("AI provider `{provider}` request failed (HTTP {status_code})."),
+        AiGatewayError::Http(_) => "AI provider transport error.".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn normalize_ui_finish_reason(raw: &str) -> &'static str {
+    match raw.trim() {
+        "stop" | "end_turn" | "stop_sequence" | "STOP" => "stop",
+        "tool_calls" | "tool_use" | "tool-calls" => "tool-calls",
+        "length" | "max_tokens" | "MAX_TOKENS" => "length",
+        "content_filter"
+        | "content-filter"
+        | "SAFETY"
+        | "RECITATION"
+        | "BLOCKLIST"
+        | "PROHIBITED_CONTENT"
+        | "SPII" => "content-filter",
+        "error" => "error",
+        _ => "other",
     }
 }
 
@@ -1191,7 +1368,7 @@ fn parse_openai_sse_chunk(
         let total = usage
             .get("total_tokens")
             .and_then(Value::as_u64)
-            .unwrap_or(input + output);
+            .unwrap_or_else(|| input.saturating_add(output));
         out.push(StreamDelta::Usage {
             usage: TokenUsage {
                 input_tokens: input,
@@ -1250,10 +1427,21 @@ fn parse_openai_sse_chunk(
 fn parse_anthropic_sse_chunk(
     value: &Value,
     pending_tools: &mut BTreeMap<usize, PartialToolCall>,
+    input_tokens: &mut u64,
     last_finish_reason: &mut Option<String>,
-) -> Vec<StreamDelta> {
+) -> Result<Vec<StreamDelta>, AiGatewayError> {
     let mut out = Vec::new();
     match value.get("type").and_then(Value::as_str) {
+        Some("message_start") => {
+            if let Some(inp) = value
+                .get("message")
+                .and_then(|m| m.get("usage"))
+                .and_then(|u| u.get("input_tokens"))
+                .and_then(Value::as_u64)
+            {
+                *input_tokens = inp;
+            }
+        }
         Some("content_block_start") => {
             let idx = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
             if let Some(block) = value.get("content_block")
@@ -1305,7 +1493,7 @@ fn parse_anthropic_sse_chunk(
             let idx = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
             if let Some(completed) = pending_tools.remove(&idx) {
                 out.push(StreamDelta::ToolCall {
-                    call: completed.finish(),
+                    call: completed.finish(AiProviderId::Anthropic)?,
                 });
             }
         }
@@ -1322,18 +1510,22 @@ fn parse_anthropic_sse_chunk(
                     .get("output_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
+                let input = usage
+                    .get("input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(*input_tokens);
                 out.push(StreamDelta::Usage {
                     usage: TokenUsage {
-                        input_tokens: 0,
+                        input_tokens: input,
                         output_tokens: output,
-                        total_tokens: output,
+                        total_tokens: input.saturating_add(output),
                     },
                 });
             }
         }
         _ => {}
     }
-    out
+    Ok(out)
 }
 
 fn parse_gemini_sse_chunk(
@@ -1393,7 +1585,7 @@ fn parse_gemini_sse_chunk(
         let total = u
             .get("totalTokenCount")
             .and_then(Value::as_u64)
-            .unwrap_or(input + output);
+            .unwrap_or_else(|| input.saturating_add(output));
         out.push(StreamDelta::Usage {
             usage: TokenUsage {
                 input_tokens: input,

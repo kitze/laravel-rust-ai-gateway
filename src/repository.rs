@@ -172,33 +172,34 @@ impl ChatRepository {
 
     /// Deletes a folder owned by `user_id`, unassigning any of that user's chats in the folder.
     pub async fn delete_folder(&self, folder_id: &str, user_id: &str) -> laravel::Result<()> {
-        let folder_id = validate_id("folder_id", folder_id)?;
-        let user_id = validate_user_id(user_id)?;
+        let folder_id = validate_id("folder_id", folder_id)?.to_owned();
+        let user_id = validate_user_id(user_id)?.to_owned();
         let now = laravel::now().timestamp();
 
-        let exists: Option<String> = db::query!(
-            "SELECT id FROM chat_folders WHERE id = {folder_id} AND user_id = {user_id}"
-        )
-        .scalar()
-        .await?;
-
-        if exists.is_none() {
-            return Err(AiGatewayError::NotFound("Chat folder".into()).into());
-        }
-
-        db::query!(
-            "UPDATE chats
-             SET folder_id = NULL, updated_at = {now}
-             WHERE user_id = {user_id} AND folder_id = {folder_id}"
-        )
-        .update()
-        .await?;
-
-        db::query!("DELETE FROM chat_folders WHERE id = {folder_id} AND user_id = {user_id}")
+        db::transaction(async move |tx| {
+            let deleted = db::query!(
+                tx,
+                "DELETE FROM chat_folders WHERE id = {folder_id} AND user_id = {user_id}"
+            )
             .delete()
             .await?;
 
-        Ok(())
+            if deleted == 0 {
+                return Err(AiGatewayError::NotFound("Chat folder".into()).into());
+            }
+
+            db::query!(
+                tx,
+                "UPDATE chats
+                 SET folder_id = NULL, updated_at = {now}
+                 WHERE user_id = {user_id} AND folder_id = {folder_id}"
+            )
+            .update()
+            .await?;
+
+            Ok(())
+        })
+        .await
     }
 
     // ── Chats ─────────────────────────────────────────────────────────────
@@ -241,13 +242,18 @@ impl ChatRepository {
         let intelligence = input.intelligence.as_str().to_owned();
         let now = laravel::now().timestamp();
 
-        db::query!(
+        let inserted = db::query!(
             "INSERT INTO chats
              (id, user_id, folder_id, title, pinned, provider_id, model_id, intelligence, created_at, updated_at)
-             VALUES ({id}, {user_id}, {folder_id}, {title}, false, {provider_id}, {model_id}, {intelligence}, {now}, {now})"
+             VALUES ({id}, {user_id}, {folder_id}, {title}, false, {provider_id}, {model_id}, {intelligence}, {now}, {now})
+             ON CONFLICT (id) DO NOTHING"
         )
         .insert()
         .await?;
+
+        if inserted.rows_affected() == 0 {
+            return Err(AiGatewayError::InvalidRequest("chat ID already exists".into()).into());
+        }
 
         Ok(Chat {
             id,
@@ -439,23 +445,30 @@ impl ChatRepository {
             .ok_or_else(|| AiGatewayError::NotFound("Chat".into()).into())
     }
 
-    /// Deletes a chat and all of its messages after verifying `user_id` ownership.
+    /// Deletes a chat and all of its messages atomically after verifying `user_id` ownership.
     pub async fn delete_chat(&self, chat_id: &str, user_id: &str) -> laravel::Result<()> {
-        let chat_id = validate_id("chat_id", chat_id)?;
-        let user_id = validate_user_id(user_id)?;
+        let chat_id = validate_id("chat_id", chat_id)?.to_owned();
+        let user_id = validate_user_id(user_id)?.to_owned();
 
-        let Some(_) = self.find_chat(chat_id, user_id).await? else {
-            return Err(AiGatewayError::NotFound("Chat".into()).into());
-        };
-
-        db::query!("DELETE FROM chat_messages WHERE chat_id = {chat_id}")
-            .delete()
-            .await?;
-        db::query!("DELETE FROM chats WHERE id = {chat_id} AND user_id = {user_id}")
+        db::transaction(async move |tx| {
+            let deleted = db::query!(
+                tx,
+                "DELETE FROM chats WHERE id = {chat_id} AND user_id = {user_id}"
+            )
             .delete()
             .await?;
 
-        Ok(())
+            if deleted == 0 {
+                return Err(AiGatewayError::NotFound("Chat".into()).into());
+            }
+
+            db::query!(tx, "DELETE FROM chat_messages WHERE chat_id = {chat_id}")
+                .delete()
+                .await?;
+
+            Ok(())
+        })
+        .await
     }
 
     // ── Messages & Destructive-Tool Approval Metadata ────────────────────
@@ -483,7 +496,7 @@ impl ChatRepository {
         .await
     }
 
-    /// Upserts a chat message after enforcing `user_id` ownership of `chat_id`.
+    /// Upserts a chat message atomically after enforcing `user_id` ownership of `chat_id`.
     ///
     /// Automatically derives the chat title from the first user message when the chat still carries
     /// `"New chat"` and touches `chats.updated_at`.
@@ -493,72 +506,78 @@ impl ChatRepository {
         user_id: &str,
         input: UpsertChatMessage,
     ) -> laravel::Result<ChatMessage> {
-        let chat_id = validate_id("chat_id", chat_id)?;
-        let user_id = validate_user_id(user_id)?;
-        let message_id = validate_id("message_id", &input.id)?;
-        let role = validate_role(&input.role)?;
-
-        let Some(chat) = self.find_chat(chat_id, user_id).await? else {
-            return Err(AiGatewayError::NotFound("Chat".into()).into());
-        };
-
-        // Prevent overwriting a message belonging to a different chat via colliding client ID.
-        let existing_chat: Option<String> =
-            db::query!("SELECT chat_id FROM chat_messages WHERE id = {message_id}")
-                .scalar()
-                .await?;
-        if let Some(existing_chat_id) = existing_chat
-            && existing_chat_id != chat_id
-        {
-            return Err(AiGatewayError::InvalidRequest(
-                "message ID belongs to another chat".into(),
-            )
-            .into());
-        }
-
+        let chat_id = validate_id("chat_id", chat_id)?.to_owned();
+        let user_id = validate_user_id(user_id)?.to_owned();
+        let message_id = validate_id("message_id", &input.id)?.to_owned();
+        let role = validate_role(&input.role)?.to_owned();
+        let derived_title = (role == "user")
+            .then(|| derive_chat_title(&extract_text_from_parts(&input.parts)));
         let now = laravel::now().timestamp();
-        let parts_json = DbJson(input.parts.clone());
-        let approval_json = input.approval_metadata.clone().map(DbJson);
+        let parts_json = DbJson(input.parts);
+        let approval_json = input.approval_metadata.map(DbJson);
 
-        db::query!(
-            "INSERT INTO chat_messages (id, chat_id, role, parts, approval_metadata, created_at)
-             VALUES ({message_id}, {chat_id}, {role}, {parts_json}, {approval_json}, {now})
-             ON CONFLICT (id)
-             DO UPDATE SET
-               parts = excluded.parts,
-               approval_metadata = COALESCE(excluded.approval_metadata, chat_messages.approval_metadata)"
-        )
-        .insert()
-        .await?;
-
-        if role == "user" && chat.title == DEFAULT_CHAT_TITLE {
-            let derived = derive_chat_title(&extract_text_from_parts(&input.parts));
-            db::query!(
-                "UPDATE chats SET title = {derived}, updated_at = {now}
-                 WHERE id = {chat_id} AND user_id = {user_id}"
-            )
-            .update()
-            .await?;
-        } else {
-            db::query!(
+        db::transaction(async move |tx| {
+            // Lock & verify the owned parent chat first inside the transaction so concurrent
+            // `delete_chat` cannot race and leave orphaned messages under a reusable chat ID.
+            let chat_touched = db::query!(
+                tx,
                 "UPDATE chats SET updated_at = {now} WHERE id = {chat_id} AND user_id = {user_id}"
             )
             .update()
             .await?;
-        }
 
-        db::query!(
-            "SELECT id, chat_id, role, parts, approval_metadata, created_at
-             FROM chat_messages
-             WHERE id = {message_id} AND chat_id = {chat_id}"
-        )
-        .select_one_as::<ChatMessage>()
-        .await?
-        .ok_or_else(|| AiGatewayError::NotFound("Chat message".into()).into())
+            if chat_touched == 0 {
+                return Err(AiGatewayError::NotFound("Chat".into()).into());
+            }
+
+            // Guard `ON CONFLICT (id) DO UPDATE` with `WHERE chat_messages.chat_id = excluded.chat_id`
+            // so concurrent upserts with colliding client message IDs can NEVER overwrite another chat.
+            let inserted = db::query!(
+                tx,
+                "INSERT INTO chat_messages (id, chat_id, role, parts, approval_metadata, created_at)
+                 VALUES ({message_id}, {chat_id}, {role}, {parts_json}, {approval_json}, {now})
+                 ON CONFLICT (id)
+                 DO UPDATE SET
+                   parts = excluded.parts,
+                   approval_metadata = COALESCE(excluded.approval_metadata, chat_messages.approval_metadata)
+                 WHERE chat_messages.chat_id = excluded.chat_id"
+            )
+            .insert()
+            .await?;
+
+            if inserted.rows_affected() == 0 {
+                return Err(AiGatewayError::InvalidRequest(
+                    "message ID belongs to another chat".into(),
+                )
+                .into());
+            }
+
+            if let Some(derived) = derived_title {
+                let default_title = DEFAULT_CHAT_TITLE;
+                db::query!(
+                    tx,
+                    "UPDATE chats SET title = {derived}, updated_at = {now}
+                     WHERE id = {chat_id} AND user_id = {user_id} AND title = {default_title}"
+                )
+                .update()
+                .await?;
+            }
+
+            db::query!(
+                tx,
+                "SELECT id, chat_id, role, parts, approval_metadata, created_at
+                 FROM chat_messages
+                 WHERE id = {message_id} AND chat_id = {chat_id}"
+            )
+            .select_one_as::<ChatMessage>()
+            .await?
+            .ok_or_else(|| AiGatewayError::NotFound("Chat message".into()).into())
+        })
+        .await
     }
 
-    /// Records or updates a destructive-tool approval decision on a persisted chat message after
-    /// verifying `user_id` owns the parent chat.
+    /// Records or updates a destructive-tool approval decision atomically on a persisted chat
+    /// message after verifying `user_id` owns the parent chat.
     pub async fn record_tool_approval(
         &self,
         chat_id: &str,
@@ -568,72 +587,83 @@ impl ChatRepository {
         approved: bool,
         reason: Option<String>,
     ) -> laravel::Result<ChatMessage> {
-        let chat_id = validate_id("chat_id", chat_id)?;
-        let user_id = validate_user_id(user_id)?;
-        let message_id = validate_id("message_id", message_id)?;
-
-        if self.find_chat(chat_id, user_id).await?.is_none() {
-            return Err(AiGatewayError::NotFound("Chat".into()).into());
-        }
-
-        let Some(mut msg) = db::query!(
-            "SELECT id, chat_id, role, parts, approval_metadata, created_at
-             FROM chat_messages
-             WHERE id = {message_id} AND chat_id = {chat_id}"
-        )
-        .select_one_as::<ChatMessage>()
-        .await?
-        else {
-            return Err(AiGatewayError::NotFound("Chat message".into()).into());
-        };
-
-        let mut approvals = msg
-            .approval_metadata
-            .take()
-            .map(|j| j.0)
-            .unwrap_or_default();
-
-        let status = if approved {
-            ToolApprovalStatus::Approved
-        } else {
-            ToolApprovalStatus::Denied
-        };
-
-        if let Some(existing) = approvals
-            .iter_mut()
-            .find(|item| item.approval_id == approval_id)
-        {
-            existing.status = status;
-            existing.decided_by = Some(user_id.to_owned());
-            if reason.is_some() {
-                existing.reason = reason;
-            }
-        } else {
-            return Err(AiGatewayError::NotFound("Tool approval request".into()).into());
-        }
-
-        let updated_json = Some(DbJson(approvals));
+        let chat_id = validate_id("chat_id", chat_id)?.to_owned();
+        let user_id = validate_user_id(user_id)?.to_owned();
+        let message_id = validate_id("message_id", message_id)?.to_owned();
+        let approval_id = approval_id.to_owned();
         let now = laravel::now().timestamp();
-        db::query!(
-            "UPDATE chat_messages SET approval_metadata = {updated_json}
-             WHERE id = {message_id} AND chat_id = {chat_id}"
-        )
-        .update()
-        .await?;
-        db::query!(
-            "UPDATE chats SET updated_at = {now} WHERE id = {chat_id} AND user_id = {user_id}"
-        )
-        .update()
-        .await?;
 
-        db::query!(
-            "SELECT id, chat_id, role, parts, approval_metadata, created_at
-             FROM chat_messages
-             WHERE id = {message_id} AND chat_id = {chat_id}"
-        )
-        .select_one_as::<ChatMessage>()
-        .await?
-        .ok_or_else(|| AiGatewayError::NotFound("Chat message".into()).into())
+        db::transaction(async move |tx| {
+            // Serialize concurrent approval decisions on this chat by locking the parent chat row
+            // before reading and updating `chat_messages.approval_metadata`.
+            let chat_touched = db::query!(
+                tx,
+                "UPDATE chats SET updated_at = {now} WHERE id = {chat_id} AND user_id = {user_id}"
+            )
+            .update()
+            .await?;
+
+            if chat_touched == 0 {
+                return Err(AiGatewayError::NotFound("Chat".into()).into());
+            }
+
+            let Some(mut msg) = db::query!(
+                tx,
+                "SELECT id, chat_id, role, parts, approval_metadata, created_at
+                 FROM chat_messages
+                 WHERE id = {message_id} AND chat_id = {chat_id}"
+            )
+            .select_one_as::<ChatMessage>()
+            .await?
+            else {
+                return Err(AiGatewayError::NotFound("Chat message".into()).into());
+            };
+
+            let mut approvals = msg
+                .approval_metadata
+                .take()
+                .map(|j| j.0)
+                .unwrap_or_default();
+
+            let status = if approved {
+                ToolApprovalStatus::Approved
+            } else {
+                ToolApprovalStatus::Denied
+            };
+
+            if let Some(existing) = approvals
+                .iter_mut()
+                .find(|item| item.approval_id == approval_id)
+            {
+                existing.status = status;
+                existing.decided_by = Some(user_id.clone());
+                if reason.is_some() {
+                    existing.reason = reason;
+                }
+            } else {
+                return Err(AiGatewayError::NotFound("Tool approval request".into()).into());
+            }
+
+            let updated_json = Some(DbJson(approvals));
+            db::query!(
+                tx,
+                "UPDATE chat_messages SET approval_metadata = {updated_json}
+                 WHERE id = {message_id} AND chat_id = {chat_id}"
+            )
+            .update()
+            .await?;
+
+            db::query!(
+                tx,
+                "SELECT id, chat_id, role, parts, approval_metadata, created_at
+                 FROM chat_messages
+                 WHERE id = {message_id} AND chat_id = {chat_id}"
+            )
+            .select_one_as::<ChatMessage>()
+            .await?
+            .ok_or_else(|| AiGatewayError::NotFound("Chat message".into()).into())
+        })
+        .await
     }
 
     async fn assert_folder_owned(&self, folder_id: &str, user_id: &str) -> laravel::Result<()> {

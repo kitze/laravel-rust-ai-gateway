@@ -655,3 +655,298 @@ fn config_debug_redacts_provider_keys() {
     assert!(!dbg.contains("AIza-secret-777"));
     assert!(dbg.contains("[REDACTED]"));
 }
+
+#[test]
+fn payload_builders_catalog_and_accumulator_security_regressions() {
+    // 1. gemini-2.0-flash does not support thinking; must clamp to Standard and emit no thinkingConfig.
+    assert_eq!(
+        resolve_intelligence_for_model(
+            AiProviderId::Gemini,
+            "gemini-2.0-flash",
+            IntelligenceLevel::High
+        ),
+        IntelligenceLevel::Standard
+    );
+    assert_eq!(
+        provider_options_for_intelligence(
+            AiProviderId::Gemini,
+            "gemini-2.0-flash",
+            IntelligenceLevel::High
+        ),
+        None
+    );
+
+    // 2. OpenAI reasoning models use max_completion_tokens; Mistral/Groq keep max_tokens.
+    let o3_payload = build_provider_payload(
+        &ChatCompletionRequest::new(AiProviderId::OpenAi, vec![ChatCompletionMessage::user("hi")])
+            .with_model("o3")
+            .with_max_tokens(512),
+        false,
+    );
+    assert_eq!(o3_payload["max_completion_tokens"], 512);
+    assert!(o3_payload.get("max_tokens").is_none());
+
+    let mistral_payload = build_provider_payload(
+        &ChatCompletionRequest::new(
+            AiProviderId::Mistral,
+            vec![ChatCompletionMessage::user("hi")],
+        )
+        .with_max_tokens(512),
+        false,
+    );
+    assert_eq!(mistral_payload["max_tokens"], 512);
+
+    // 3. Anthropic non-thinking respects explicit small max_tokens (< 4096).
+    let ant_payload = build_provider_payload(
+        &ChatCompletionRequest::new(
+            AiProviderId::Anthropic,
+            vec![ChatCompletionMessage::user("hi")],
+        )
+        .with_max_tokens(64),
+        false,
+    );
+    assert_eq!(ant_payload["max_tokens"], 64);
+
+    // 4. Gemini tool result wraps non-object JSON (e.g. scalar "42") in an object.
+    let gemini_tool = build_provider_payload(
+        &ChatCompletionRequest::new(
+            AiProviderId::Gemini,
+            vec![ChatCompletionMessage::tool_result("c1", "count", "42")],
+        ),
+        false,
+    );
+    assert_eq!(
+        gemini_tool["contents"][0]["parts"][0]["functionResponse"]["response"],
+        json!({ "result": 42 })
+    );
+
+    // 5. UiMessageAccumulator preserves interleaving order, ToolApprovalResponse, and ToolInputError.
+    let mut acc = UiMessageAccumulator::new();
+    acc.push(&UiMessageChunk::TextStart { id: "t-0".into() });
+    acc.push(&UiMessageChunk::TextDelta {
+        id: "t-0".into(),
+        delta: "Checking...".into(),
+    });
+    acc.push(&UiMessageChunk::ToolInputAvailable {
+        tool_call_id: "tc_1".into(),
+        tool_name: "delete_item".into(),
+        input: json!({ "id": 1 }),
+        provider_executed: None,
+        dynamic: None,
+        title: None,
+    });
+    acc.push(&UiMessageChunk::ToolApprovalRequest {
+        approval_id: "appr_1".into(),
+        tool_call_id: "tc_1".into(),
+        reason: Some("Confirm?".into()),
+    });
+    acc.push(&UiMessageChunk::ToolApprovalResponse {
+        approval_id: "appr_1".into(),
+        approved: true,
+        reason: Some("OK".into()),
+    });
+    acc.push(&UiMessageChunk::ToolInputError {
+        tool_call_id: "tc_bad".into(),
+        tool_name: "broken_tool".into(),
+        input: json!({}),
+        error_text: "invalid JSON".into(),
+    });
+    acc.push(&UiMessageChunk::TextStart { id: "t-1".into() });
+    acc.push(&UiMessageChunk::TextDelta {
+        id: "t-1".into(),
+        delta: "Done!".into(),
+    });
+
+    let parts = acc.to_ui_parts();
+    assert_eq!(parts.len(), 4);
+    assert_eq!(parts[0]["type"], "text");
+    assert_eq!(parts[0]["text"], "Checking...");
+    assert_eq!(parts[1]["type"], "tool-delete_item");
+    assert_eq!(parts[1]["state"], "approval-responded");
+    assert_eq!(parts[1]["approval"]["approved"], true);
+    assert_eq!(parts[2]["type"], "tool-broken_tool");
+    assert_eq!(parts[2]["state"], "output-error");
+    assert_eq!(parts[2]["errorText"], "invalid JSON");
+    assert_eq!(parts[3]["type"], "text");
+    assert_eq!(parts[3]["text"], "Done!");
+}
+
+#[laravel::test(app = create_app)]
+async fn client_validation_sse_errors_usage_and_repository_isolation_regressions(
+    app: Application,
+) -> laravel::Result<()> {
+    let gateway = app.resolve::<AiGatewayClient>().await;
+
+    // 1. Rejects Gemini model path traversal and CRLF in BYOK API key.
+    let bad_model_req = ChatCompletionRequest::new(
+        AiProviderId::Gemini,
+        vec![ChatCompletionMessage::user("hi")],
+    )
+    .with_model("../../v1/evil?x=1#");
+    assert!(matches!(
+        gateway.complete(&bad_model_req, "valid-key").await,
+        Err(AiGatewayError::InvalidRequest(_))
+    ));
+
+    let bad_key_req = ChatCompletionRequest::new(
+        AiProviderId::OpenAi,
+        vec![ChatCompletionMessage::user("hi")],
+    );
+    assert!(matches!(
+        gateway
+            .complete(&bad_key_req, "sk-bad\r\nX-Injected: 1")
+            .await,
+        Err(AiGatewayError::InvalidRequest(_))
+    ));
+
+    // 2. Auto-select provider does not send foreign catalog model (gpt-5.4) to Anthropic.
+    let ant_only = StaticProviderKeyResolver::new().with_key(AiProviderId::Anthropic, "sk-ant-1");
+    let resolved = resolve_provider(
+        &ant_only,
+        &AiGatewayConfig::default(),
+        None,
+        &ProviderSelection {
+            provider: None,
+            model_id: Some("gpt-5.4".into()),
+            intelligence: IntelligenceLevel::Standard,
+        },
+    )
+    .await?;
+    assert_eq!(resolved.provider, AiProviderId::Anthropic);
+    assert_eq!(resolved.model_id, "claude-sonnet-4-20250514");
+
+    // 3. Streaming: Anthropic message_start input_tokens merged, normalized finishReason,
+    //    provider SSE error emits Error + finishReason:"error" (not "stop"),
+    //    and overflowing token totals do not panic.
+    let anthropic_with_usage = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":25}}\n\n"
+    );
+    let anthropic_err_sse = concat!(
+        "event: error\n",
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"secret upstream stack\"}}\n\n"
+    );
+    let openai_overflow_json = json!({
+        "choices": [{ "message": { "content": "ok" }, "finish_reason": "stop" }],
+        "usage": { "prompt_tokens": u64::MAX, "completion_tokens": 1 }
+    });
+    let openai_bad_tool_json = json!({
+        "choices": [{
+            "message": {
+                "content": "",
+                "tool_calls": [{ "id": "tc_1", "function": { "name": "rm", "arguments": "{\"path\":" } }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+
+    let _http = client::fake()
+        .with(
+            "https://api.anthropic.com/v1/messages",
+            client::sequence()
+                .push(
+                    client::response()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(anthropic_with_usage),
+                )
+                .push(
+                    client::response()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(anthropic_err_sse),
+                ),
+        )
+        .with(
+            "https://api.openai.com/v1/chat/completions",
+            client::sequence()
+                .push(client::response().status(200).json(openai_overflow_json))
+                .push(client::response().status(200).json(openai_bad_tool_json)),
+        );
+
+    let ant_req = ChatCompletionRequest::new(
+        AiProviderId::Anthropic,
+        vec![ChatCompletionMessage::user("hi")],
+    );
+    let ok_chunks: Vec<UiMessageChunk> = gateway
+        .stream_ui_chunks(&ant_req, "sk-ant-ok", "m1")
+        .await?
+        .collect()
+        .await;
+    let finish_chunk = ok_chunks
+        .iter()
+        .find_map(|c| match c {
+            UiMessageChunk::Finish {
+                finish_reason,
+                message_metadata,
+            } => Some((finish_reason.as_deref(), message_metadata.clone())),
+            _ => None,
+        })
+        .expect("finish chunk present");
+    assert_eq!(finish_chunk.0, Some("stop"));
+    let usage = &finish_chunk.1.unwrap()["usage"];
+    assert_eq!(usage["inputTokens"], 100);
+    assert_eq!(usage["outputTokens"], 25);
+    assert_eq!(usage["totalTokens"], 125);
+
+    let err_chunks: Vec<UiMessageChunk> = gateway
+        .stream_ui_chunks(&ant_req, "sk-ant-ok", "m2")
+        .await?
+        .collect()
+        .await;
+    assert!(err_chunks.iter().any(|c| matches!(
+        c,
+        UiMessageChunk::Error { error_text } if !error_text.contains("secret upstream stack")
+    )));
+    assert!(err_chunks.iter().any(|c| matches!(
+        c,
+        UiMessageChunk::Finish { finish_reason: Some(r), .. } if r == "error"
+    )));
+
+    // Overflowing OpenAI usage saturates cleanly without panicking.
+    let overflow_res = gateway.complete(&bad_key_req, "sk-ok").await?;
+    assert_eq!(overflow_res.usage.unwrap().total_tokens, u64::MAX);
+
+    // Malformed OpenAI tool call arguments JSON fails explicitly instead of returning `{}`.
+    assert!(matches!(
+        gateway.complete(&bad_key_req, "sk-ok").await,
+        Err(AiGatewayError::ProviderApi { .. })
+    ));
+
+    // 4. Repository: colliding message ID cannot overwrite another user's chat message!
+    let repo = app.resolve::<ChatRepository>().await;
+    let chat_a = repo.create_chat("alice", CreateChat::default()).await?;
+    let chat_b = repo.create_chat("bob", CreateChat::default()).await?;
+    repo.upsert_message(
+        &chat_a.id,
+        "alice",
+        UpsertChatMessage::new(
+            "shared_msg_id",
+            "user",
+            vec![json!({ "type": "text", "text": "Alice secret" })],
+        ),
+    )
+    .await?;
+    assert!(
+        repo.upsert_message(
+            &chat_b.id,
+            "bob",
+            UpsertChatMessage::new(
+                "shared_msg_id",
+                "user",
+                vec![json!({ "type": "text", "text": "Bob overwrite" })],
+            ),
+        )
+        .await
+        .is_err()
+    );
+    let alice_msgs = repo.list_messages(&chat_a.id, "alice").await?;
+    assert_eq!(alice_msgs.len(), 1);
+    assert_eq!(alice_msgs[0].parts.0[0]["text"], "Alice secret");
+
+    Ok(())
+}
