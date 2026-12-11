@@ -201,7 +201,7 @@ Multi\-provider AI chat gateway for Laravel for Rust: curated OpenAI/Anthropic/G
 
 # laravel-rust-ai-gateway
 
-Multi-provider AI chat gateway for **Laravel for Rust** (`laravel-rust >= 0.2.0`), grounded in Zero To Shipped's AI chat workspace and Vercel AI SDK UIMessage streaming protocol.
+Multi-provider AI chat gateway for **Laravel for Rust** (`laravel-rust >= 0.3.0`), grounded in Zero To Shipped's AI chat workspace and Vercel AI SDK UIMessage streaming protocol.
 
 ## Features
 
