@@ -304,19 +304,15 @@ pub enum ProviderThinkingOptions {
 }
 
 impl ProviderThinkingOptions {
-    /// Serializes into the provider-native JSON snippet attached to upstream API payloads.
+    /// Serializes into the provider-native JSON snippet attached to upstream Chat Completions /
+    /// Messages / GenerateContent API payloads (matching [`crate::build_provider_payload`]).
     #[must_use]
     pub fn to_provider_json(&self) -> Value {
         match self {
             Self::OpenAi {
-                reasoning_effort,
-                reasoning_summary,
+                reasoning_effort, ..
             } => json!({
                 "reasoning_effort": reasoning_effort.as_str(),
-                "reasoning": {
-                    "effort": reasoning_effort.as_str(),
-                    "summary": reasoning_summary,
-                }
             }),
             Self::Anthropic { budget_tokens } => json!({
                 "thinking": {
@@ -335,6 +331,24 @@ impl ProviderThinkingOptions {
             }),
         }
     }
+
+    /// Serializes into the OpenAI Responses API JSON snippet when targeting `/responses` rather
+    /// than `/chat/completions` (falls back to [`Self::to_provider_json`] for other providers).
+    #[must_use]
+    pub fn to_responses_api_json(&self) -> Value {
+        match self {
+            Self::OpenAi {
+                reasoning_effort,
+                reasoning_summary,
+            } => json!({
+                "reasoning": {
+                    "effort": reasoning_effort.as_str(),
+                    "summary": reasoning_summary,
+                }
+            }),
+            other => other.to_provider_json(),
+        }
+    }
 }
 
 /// Maps `(provider, model_id, intelligence)` to provider-native reasoning/thinking options,
@@ -351,6 +365,11 @@ pub fn provider_options_for_intelligence(
 
     match provider {
         AiProviderId::OpenAi => {
+            if let Some(model) = find_model(provider, model_id)
+                && !model.supports_thinking
+            {
+                return None;
+            }
             // Non-reasoning OpenAI models (e.g. gpt-4.1, gpt-4o) reject `reasoning_effort`.
             let supports_reasoning = model_id.starts_with('o') || model_id.starts_with("gpt-5");
             if !supports_reasoning {
@@ -442,7 +461,7 @@ pub fn models_for_provider(provider: AiProviderId) -> Vec<ProviderModelDefinitio
                 "Fast",
                 "gpt-5.4-mini",
                 "GPT-5.4 Mini",
-                false,
+                true,
                 &[Standard, Low, Medium],
             ),
             def("Fast", "gpt-5.4-nano", "GPT-5.4 Nano", false, &[Standard]),
@@ -462,20 +481,8 @@ pub fn models_for_provider(provider: AiProviderId) -> Vec<ProviderModelDefinitio
                 true,
                 &[Low, Medium, High],
             ),
-            def(
-                "Legacy",
-                "gpt-4.1",
-                "GPT-4.1",
-                false,
-                &[Standard, Medium, High],
-            ),
-            def(
-                "Legacy",
-                "gpt-4o",
-                "GPT-4o",
-                false,
-                &[Standard, Medium, High],
-            ),
+            def("Legacy", "gpt-4.1", "GPT-4.1", false, &[Standard]),
+            def("Legacy", "gpt-4o", "GPT-4o", false, &[Standard]),
         ],
         AiProviderId::Anthropic => vec![
             def(
@@ -522,7 +529,7 @@ pub fn models_for_provider(provider: AiProviderId) -> Vec<ProviderModelDefinitio
                 "mistral-large-latest",
                 "Mistral Large",
                 false,
-                &[Standard, Medium, High],
+                &[Standard],
             ),
             def(
                 "Fast",

@@ -353,7 +353,9 @@ async fn complete_stream_and_vercel_sse_route_work_across_providers(
         "event: content_block_stop\n",
         "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
         "event: message_delta\n",
-        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":22}}\n\n"
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":22}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
     );
 
     let gemini_body = json!({
@@ -824,7 +826,9 @@ async fn client_validation_sse_errors_usage_and_repository_isolation_regressions
         "event: content_block_delta\n",
         "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
         "event: message_delta\n",
-        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":25}}\n\n"
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":25}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
     );
     let anthropic_err_sse = concat!(
         "event: error\n",
@@ -947,6 +951,366 @@ async fn client_validation_sse_errors_usage_and_repository_isolation_regressions
     let alice_msgs = repo.list_messages(&chat_a.id, "alice").await?;
     assert_eq!(alice_msgs.len(), 1);
     assert_eq!(alice_msgs[0].parts.0[0]["text"], "Alice secret");
+
+    Ok(())
+}
+
+#[test]
+fn catalog_invariants_openai_serializer_model_trimming_and_title_byte_limit() {
+    // 1. Every catalog model's advertised nonstandard intelligence levels produce provider options,
+    //    and non-thinking models advertise only Standard.
+    for entry in full_catalog() {
+        for model in entry.models {
+            for &level in &model.intelligence_levels {
+                let opts = provider_options_for_intelligence(entry.id, &model.id, level);
+                if level == IntelligenceLevel::Standard {
+                    assert!(
+                        opts.is_none(),
+                        "{}/{} Standard should not emit thinking options",
+                        entry.id,
+                        model.id
+                    );
+                } else {
+                    assert!(
+                        model.supports_thinking && opts.is_some(),
+                        "{}/{} advertised {:?} but supports_thinking={} opts={:?}",
+                        entry.id,
+                        model.id,
+                        level,
+                        model.supports_thinking,
+                        opts
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. OpenAI ProviderThinkingOptions::to_provider_json matches build_provider_payload().
+    let o3_opt = provider_options_for_intelligence(AiProviderId::OpenAi, "o3", IntelligenceLevel::High)
+        .expect("o3 high options");
+    let o3_json = o3_opt.to_provider_json();
+    assert_eq!(o3_json, json!({ "reasoning_effort": "high" }));
+    assert!(o3_json.get("reasoning").is_none());
+
+    // 3. Whitespace-padded model ID normalizes consistently across payload fields.
+    let padded = build_provider_payload(
+        &ChatCompletionRequest::new(AiProviderId::OpenAi, vec![ChatCompletionMessage::user("hi")])
+            .with_model(" o3 ")
+            .with_intelligence(IntelligenceLevel::High)
+            .with_max_tokens(512),
+        false,
+    );
+    assert_eq!(padded["model"], "o3");
+    assert_eq!(padded["max_completion_tokens"], 512);
+    assert_eq!(padded["reasoning_effort"], "high");
+
+    // 4. Anthropic explicit max_tokens is never silently inflated above caller limit.
+    let ant_explicit = build_provider_payload(
+        &ChatCompletionRequest::new(
+            AiProviderId::Anthropic,
+            vec![ChatCompletionMessage::user("hi")],
+        )
+        .with_intelligence(IntelligenceLevel::Low)
+        .with_max_tokens(2_500),
+        false,
+    );
+    assert_eq!(ant_explicit["max_tokens"], 2_500);
+    assert_eq!(ant_explicit["thinking"]["budget_tokens"], 2_000);
+
+    // 5. derive_chat_title respects BOTH 60 chars and 200 UTF-8 bytes for 4-byte emoji.
+    let sixty_emoji = "🚀".repeat(60);
+    let derived = derive_chat_title(&sixty_emoji);
+    assert!(derived.len() <= 200, "derived len was {}", derived.len());
+    assert!(derived.ends_with("..."));
+
+    // 6. UiMessageAccumulator tracks incomplete reasoning as "streaming" and records Error/Abort.
+    let mut incomplete = UiMessageAccumulator::new();
+    incomplete.push(&UiMessageChunk::ReasoningStart { id: "r-0".into() });
+    incomplete.push(&UiMessageChunk::ReasoningDelta {
+        id: "r-0".into(),
+        delta: "partial".into(),
+    });
+    incomplete.push(&UiMessageChunk::Abort {
+        reason: Some("user_cancelled".into()),
+    });
+    assert!(incomplete.is_aborted());
+    assert!(!incomplete.is_complete());
+    let parts = incomplete.to_ui_parts();
+    assert_eq!(parts[0]["state"], "streaming");
+}
+
+#[laravel::test(app = create_app)]
+async fn gateway_protocol_validation_interleaving_thinking_mistral_gemini_and_repo_ordering(
+    app: Application,
+) -> laravel::Result<()> {
+    let gateway = app.resolve::<AiGatewayClient>().await;
+    let repo = app.resolve::<ChatRepository>().await;
+
+    // 1. Rejects system-only conversations for Anthropic & Gemini, and invalid Anthropic thinking max_tokens.
+    let sys_only_ant = ChatCompletionRequest::new(
+        AiProviderId::Anthropic,
+        vec![ChatCompletionMessage::system("You are helpful")],
+    );
+    assert!(matches!(
+        gateway.complete(&sys_only_ant, "sk-ant-ok").await,
+        Err(AiGatewayError::InvalidRequest(_))
+    ));
+    let sys_only_gem = ChatCompletionRequest::new(
+        AiProviderId::Gemini,
+        vec![ChatCompletionMessage::system("System only")],
+    );
+    assert!(matches!(
+        gateway.complete(&sys_only_gem, "gem-ok").await,
+        Err(AiGatewayError::InvalidRequest(_))
+    ));
+    let bad_budget = ChatCompletionRequest::new(
+        AiProviderId::Anthropic,
+        vec![ChatCompletionMessage::user("hi")],
+    )
+    .with_intelligence(IntelligenceLevel::High)
+    .with_max_tokens(512);
+    assert!(matches!(
+        gateway.complete(&bad_budget, "sk-ant-ok").await,
+        Err(AiGatewayError::InvalidRequest(_))
+    ));
+
+    // 2. HTTP fixtures for premature EOF, malformed {}, Mistral structured content & object args,
+    //    Anthropic signed thinking continuation, Gemini correlation IDs & promptFeedback block,
+    //    and alternating text/reasoning UI chunk IDs.
+    let premature_openai_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Truncated\"}}]}\n\n";
+    let alternating_openai_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Before\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Thinking\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"After\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let mistral_structured = json!({
+        "choices": [{
+            "message": {
+                "content": [
+                    { "type": "text", "text": "Hello " },
+                    { "type": "text", "text": "Mistral" }
+                ],
+                "tool_calls": [{
+                    "id": "tc_m1",
+                    "function": {
+                        "name": "lookup_weather",
+                        "arguments": { "city": "Paris" }
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+    let anthropic_thinking_tool = json!({
+        "content": [
+            { "type": "thinking", "thinking": "Checking DB", "signature": "sig_abc123" },
+            { "type": "tool_use", "id": "toolu_42", "name": "query_db", "input": { "sql": "SELECT 1" } }
+        ],
+        "stop_reason": "tool_use"
+    });
+    let gemini_blocked = json!({
+        "promptFeedback": { "blockReason": "SAFETY" }
+    });
+    let gemini_corr = json!({
+        "candidates": [{
+            "content": {
+                "parts": [
+                    { "functionCall": { "id": "fc_1", "name": "lookup", "args": { "k": "a" } } },
+                    { "functionCall": { "id": "fc_2", "name": "lookup", "args": { "k": "b" } } }
+                ]
+            },
+            "finishReason": "STOP"
+        }]
+    });
+
+    let _http = client::fake()
+        .with(
+            "https://api.openai.com/v1/chat/completions",
+            client::sequence()
+                .push(client::response().status(200).json(json!({})))
+                .push(
+                    client::response()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(premature_openai_sse),
+                )
+                .push(
+                    client::response()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(alternating_openai_sse),
+                ),
+        )
+        .with(
+            "https://api.mistral.ai/v1/chat/completions",
+            client::response().status(200).json(mistral_structured),
+        )
+        .with(
+            "https://api.anthropic.com/v1/messages",
+            client::sequence()
+                .push(client::response().status(200).json(json!({})))
+                .push(client::response().status(200).json(anthropic_thinking_tool)),
+        )
+        .with(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-05-20:generateContent",
+            client::sequence()
+                .push(client::response().status(200).json(json!({})))
+                .push(client::response().status(200).json(gemini_blocked))
+                .push(client::response().status(200).json(gemini_corr)),
+        );
+
+    let oai_req = ChatCompletionRequest::new(
+        AiProviderId::OpenAi,
+        vec![ChatCompletionMessage::user("hi")],
+    );
+    // Malformed `{}` fails with ProviderApi.
+    assert!(matches!(
+        gateway.complete(&oai_req, "sk-ok").await,
+        Err(AiGatewayError::ProviderApi { .. })
+    ));
+
+    // Premature SSE EOF emits Error + finishReason "error" (not "stop").
+    let truncated_chunks: Vec<UiMessageChunk> = gateway
+        .stream_ui_chunks(&oai_req, "sk-ok", "m_trunc")
+        .await?
+        .collect()
+        .await;
+    assert!(truncated_chunks.iter().any(|c| matches!(c, UiMessageChunk::Error { .. })));
+    assert!(truncated_chunks.iter().any(|c| matches!(
+        c,
+        UiMessageChunk::Finish { finish_reason: Some(r), .. } if r == "error"
+    )));
+
+    // Alternating text -> reasoning -> text preserves distinct order in UiMessageAccumulator!
+    let alt_chunks: Vec<UiMessageChunk> = gateway
+        .stream_ui_chunks(&oai_req, "sk-ok", "m_alt")
+        .await?
+        .collect()
+        .await;
+    let mut acc = UiMessageAccumulator::new();
+    for chunk in &alt_chunks {
+        acc.push(chunk);
+    }
+    assert!(acc.is_complete());
+    let parts = acc.to_ui_parts();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0], json!({ "type": "text", "text": "Before" }));
+    assert_eq!(parts[1], json!({ "type": "reasoning", "text": "Thinking", "state": "done" }));
+    assert_eq!(parts[2], json!({ "type": "text", "text": "After" }));
+
+    // Mistral structured text + native object tool arguments parsed cleanly.
+    let mistral_res = gateway
+        .complete(
+            &ChatCompletionRequest::new(
+                AiProviderId::Mistral,
+                vec![ChatCompletionMessage::user("Weather?")],
+            ),
+            "msk-ok",
+        )
+        .await?;
+    assert_eq!(mistral_res.text, "Hello Mistral");
+    assert_eq!(mistral_res.tool_calls[0].arguments, json!({ "city": "Paris" }));
+
+    // Anthropic: malformed `{}` fails; valid extended-thinking tool turn preserves signature for replay.
+    let ant_req = ChatCompletionRequest::new(
+        AiProviderId::Anthropic,
+        vec![ChatCompletionMessage::user("Check")],
+    );
+    assert!(matches!(
+        gateway.complete(&ant_req, "sk-ant-ok").await,
+        Err(AiGatewayError::ProviderApi { .. })
+    ));
+    let ant_turn1 = gateway.complete(&ant_req, "sk-ant-ok").await?;
+    assert_eq!(ant_turn1.provider_content_blocks.len(), 1);
+    assert_eq!(ant_turn1.provider_content_blocks[0]["signature"], "sig_abc123");
+    let followup_payload = build_provider_payload(
+        &ChatCompletionRequest::new(
+            AiProviderId::Anthropic,
+            vec![
+                ChatCompletionMessage::user("Check"),
+                ChatCompletionMessage::from_response(&ant_turn1),
+                ChatCompletionMessage::tool_result("toolu_42", "query_db", "ok"),
+            ],
+        ),
+        false,
+    );
+    assert_eq!(followup_payload["messages"][1]["content"][0]["type"], "thinking");
+    assert_eq!(
+        followup_payload["messages"][1]["content"][0]["signature"],
+        "sig_abc123"
+    );
+    assert_eq!(followup_payload["messages"][1]["content"][1]["type"], "tool_use");
+
+    // Gemini: malformed `{}` fails; promptFeedback block surfaces SAFETY; correlation IDs round-trip.
+    let gem_req = ChatCompletionRequest::new(
+        AiProviderId::Gemini,
+        vec![ChatCompletionMessage::user("Hi")],
+    );
+    assert!(matches!(
+        gateway.complete(&gem_req, "gem-ok").await,
+        Err(AiGatewayError::ProviderApi { .. })
+    ));
+    let gem_blocked_res = gateway.complete(&gem_req, "gem-ok").await?;
+    assert_eq!(gem_blocked_res.finish_reason.as_deref(), Some("SAFETY"));
+
+    let gem_corr_res = gateway.complete(&gem_req, "gem-ok").await?;
+    assert_eq!(gem_corr_res.tool_calls[0].id, "fc_1");
+    assert_eq!(gem_corr_res.tool_calls[1].id, "fc_2");
+    let gem_followup = build_provider_payload(
+        &ChatCompletionRequest::new(
+            AiProviderId::Gemini,
+            vec![
+                ChatCompletionMessage::user("Hi"),
+                ChatCompletionMessage::from_response(&gem_corr_res),
+                ChatCompletionMessage::tool_result("fc_1", "lookup", r#"{"v":1}"#),
+            ],
+        ),
+        false,
+    );
+    assert_eq!(gem_followup["contents"][1]["parts"][0]["functionCall"]["id"], "fc_1");
+    assert_eq!(gem_followup["contents"][2]["parts"][0]["functionResponse"]["id"], "fc_1");
+
+    // 3. Repository: create_chat enforces 128-byte model_id, emoji title passes update_chat_title,
+    //    and message sequence preserves insertion order despite reverse-lexicographical IDs.
+    assert!(
+        repo.create_chat(
+            "u_ord",
+            CreateChat {
+                model_id: Some("x".repeat(129)),
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err()
+    );
+    let chat = repo.create_chat("u_ord", CreateChat::default()).await?;
+    let derived_emoji = derive_chat_title(&"🚀".repeat(60));
+    repo.update_chat_title(&chat.id, "u_ord", &derived_emoji)
+        .await?;
+
+    repo.upsert_message(
+        &chat.id,
+        "u_ord",
+        UpsertChatMessage::new("zzz_user", "user", vec![json!({ "type": "text", "text": "First" })]),
+    )
+    .await?;
+    repo.upsert_message(
+        &chat.id,
+        "u_ord",
+        UpsertChatMessage::new(
+            "aaa_assistant",
+            "assistant",
+            vec![json!({ "type": "text", "text": "Second" })],
+        ),
+    )
+    .await?;
+    let msgs = repo.list_messages(&chat.id, "u_ord").await?;
+    assert_eq!(
+        msgs.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["zzz_user", "aaa_assistant"]
+    );
 
     Ok(())
 }

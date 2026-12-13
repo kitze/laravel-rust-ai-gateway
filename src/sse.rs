@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::{Stream, StreamExt};
 use laravel::http::sse::{Event, EventStream};
@@ -211,11 +211,18 @@ where
 pub struct UiMessageAccumulator {
     pub message_id: Option<String>,
     pub finish_reason: Option<String>,
+    pub error_text: Option<String>,
+    pub aborted: bool,
+    pub abort_reason: Option<String>,
     part_order: Vec<AccumulatedPartRef>,
     reasoning_buffers: BTreeMap<String, String>,
+    closed_reasoning: BTreeSet<String>,
     text_buffers: BTreeMap<String, String>,
+    closed_text: BTreeSet<String>,
     tools: BTreeMap<String, AccumulatedToolPart>,
     approvals: Vec<ToolApprovalMetadata>,
+    step_count: usize,
+    completed_steps: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,6 +259,12 @@ impl UiMessageAccumulator {
                     self.message_id = message_id.clone();
                 }
             }
+            UiMessageChunk::StartStep => {
+                self.step_count += 1;
+            }
+            UiMessageChunk::FinishStep => {
+                self.completed_steps += 1;
+            }
             UiMessageChunk::ReasoningStart { id } => {
                 if !self.reasoning_buffers.contains_key(id) {
                     self.part_order.push(AccumulatedPartRef::Reasoning(id.clone()));
@@ -267,6 +280,9 @@ impl UiMessageAccumulator {
                     buf.push_str(delta);
                 }
             }
+            UiMessageChunk::ReasoningEnd { id } => {
+                self.closed_reasoning.insert(id.clone());
+            }
             UiMessageChunk::TextStart { id } => {
                 if !self.text_buffers.contains_key(id) {
                     self.part_order.push(AccumulatedPartRef::Text(id.clone()));
@@ -281,6 +297,9 @@ impl UiMessageAccumulator {
                 if let Some(buf) = self.text_buffers.get_mut(id) {
                     buf.push_str(delta);
                 }
+            }
+            UiMessageChunk::TextEnd { id } => {
+                self.closed_text.insert(id.clone());
             }
             UiMessageChunk::ToolInputAvailable {
                 tool_call_id,
@@ -399,6 +418,13 @@ impl UiMessageAccumulator {
                     tool.denied = true;
                 }
             }
+            UiMessageChunk::Error { error_text } => {
+                self.error_text = Some(error_text.clone());
+            }
+            UiMessageChunk::Abort { reason } => {
+                self.aborted = true;
+                self.abort_reason = reason.clone();
+            }
             UiMessageChunk::Finish { finish_reason, .. } => {
                 self.finish_reason = finish_reason.clone();
             }
@@ -417,10 +443,15 @@ impl UiMessageAccumulator {
                     if let Some(text) = self.reasoning_buffers.get(id)
                         && !text.is_empty()
                     {
+                        let state = if self.closed_reasoning.contains(id) {
+                            "done"
+                        } else {
+                            "streaming"
+                        };
                         parts.push(json!({
                             "type": "reasoning",
                             "text": text,
-                            "state": "done",
+                            "state": state,
                         }));
                     }
                 }
@@ -484,5 +515,41 @@ impl UiMessageAccumulator {
     #[must_use]
     pub fn approvals(&self) -> &[ToolApprovalMetadata] {
         &self.approvals
+    }
+
+    /// Returns `true` when the stream emitted a terminal [`UiMessageChunk::Error`].
+    #[must_use]
+    pub const fn has_error(&self) -> bool {
+        self.error_text.is_some()
+    }
+
+    /// Returns `true` when the stream emitted a terminal [`UiMessageChunk::Abort`].
+    #[must_use]
+    pub const fn is_aborted(&self) -> bool {
+        self.aborted
+    }
+
+    /// Returns `true` when the stream finished cleanly without error or abort and all opened
+    /// reasoning and text parts received matching end events.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.finish_reason.is_some()
+            && !self.has_error()
+            && !self.aborted
+            && self.finish_reason.as_deref() != Some("error")
+            && self
+                .reasoning_buffers
+                .keys()
+                .all(|id| self.closed_reasoning.contains(id))
+            && self
+                .text_buffers
+                .keys()
+                .all(|id| self.closed_text.contains(id))
+    }
+
+    /// Returns the number of steps started and finished during this stream.
+    #[must_use]
+    pub const fn step_counts(&self) -> (usize, usize) {
+        (self.step_count, self.completed_steps)
     }
 }

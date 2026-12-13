@@ -14,20 +14,33 @@ const MAX_USER_ID_BYTES: usize = 128;
 const MAX_NAME_BYTES: usize = 160;
 const MAX_TITLE_BYTES: usize = 200;
 
-/// Derives a concise chat title from the first user message (matching ZTS `deriveChatTitle`).
+/// Derives a concise chat title from the first user message (matching ZTS `deriveChatTitle`),
+/// respecting both the 60-character cap and `MAX_TITLE_BYTES` (200 UTF-8 bytes) so derived titles
+/// are always accepted by [`ChatRepository::update_chat_title`].
 #[must_use]
 pub fn derive_chat_title(text: &str) -> String {
+    const MAX_TITLE_CHARS: usize = 60;
+    const ELLIPSIS: &str = "...";
+
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.is_empty() {
         return DEFAULT_CHAT_TITLE.to_owned();
     }
-    let chars: Vec<char> = normalized.chars().collect();
-    if chars.len() <= 60 {
-        normalized
-    } else {
-        let prefix: String = chars[..57].iter().collect();
-        format!("{prefix}...")
+
+    if normalized.chars().count() <= MAX_TITLE_CHARS && normalized.len() <= MAX_TITLE_BYTES {
+        return normalized;
     }
+
+    let max_prefix_chars = MAX_TITLE_CHARS - ELLIPSIS.len();
+    let max_prefix_bytes = MAX_TITLE_BYTES - ELLIPSIS.len();
+    let mut prefix = String::new();
+    for (count, ch) in normalized.chars().enumerate() {
+        if count >= max_prefix_chars || prefix.len() + ch.len_utf8() > max_prefix_bytes {
+            break;
+        }
+        prefix.push(ch);
+    }
+    format!("{prefix}{ELLIPSIS}")
 }
 
 /// Extracts concatenated plain text from a Vercel AI SDK UIMessage `parts` array.
@@ -204,21 +217,18 @@ impl ChatRepository {
 
     // ── Chats ─────────────────────────────────────────────────────────────
 
-    /// Creates a new chat owned by `user_id`. If `input.folder_id` is supplied, verifies the
-    /// folder is also owned by `user_id`.
+    /// Creates a new chat owned by `user_id`. If `input.folder_id` is supplied, atomically
+    /// verifies and locks the folder inside a transaction so concurrent folder deletion cannot
+    /// leave a dangling reference.
     pub async fn create_chat(&self, user_id: &str, input: CreateChat) -> laravel::Result<Chat> {
-        let user_id = validate_user_id(user_id)?;
+        let user_id = validate_user_id(user_id)?.to_owned();
         let id = match input.id {
             Some(custom) => validate_id("chat_id", &custom)?.to_owned(),
             None => new_id("chat"),
         };
 
         let folder_id = match input.folder_id.as_deref() {
-            Some(fid) => {
-                let fid = validate_id("folder_id", fid)?;
-                self.assert_folder_owned(fid, user_id).await?;
-                Some(fid.to_owned())
-            }
+            Some(fid) => Some(validate_id("folder_id", fid)?.to_owned()),
             None => None,
         };
 
@@ -233,40 +243,61 @@ impl ChatRepository {
         };
 
         let provider_id = input.provider.map(|p| p.as_str().to_owned());
-        let model_id = input
+        let model_id = match input
             .model_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
+        {
+            Some(m) => Some(validate_bounded("model_id", m, 128)?.to_owned()),
+            None => None,
+        };
         let intelligence = input.intelligence.as_str().to_owned();
-        let now = laravel::now().timestamp();
 
-        let inserted = db::query!(
-            "INSERT INTO chats
-             (id, user_id, folder_id, title, pinned, provider_id, model_id, intelligence, created_at, updated_at)
-             VALUES ({id}, {user_id}, {folder_id}, {title}, false, {provider_id}, {model_id}, {intelligence}, {now}, {now})
-             ON CONFLICT (id) DO NOTHING"
-        )
-        .insert()
-        .await?;
+        db::transaction(async move |tx| {
+            let now = laravel::now().timestamp();
+            if let Some(ref fid) = folder_id {
+                let exists = db::query!(
+                    tx,
+                    "UPDATE chat_folders
+                     SET updated_at = updated_at
+                     WHERE id = {fid} AND user_id = {user_id}"
+                )
+                .update()
+                .await?;
+                if exists == 0 {
+                    return Err(AiGatewayError::NotFound("Chat folder".into()).into());
+                }
+            }
 
-        if inserted.rows_affected() == 0 {
-            return Err(AiGatewayError::InvalidRequest("chat ID already exists".into()).into());
-        }
+            let inserted = db::query!(
+                tx,
+                "INSERT INTO chats
+                 (id, user_id, folder_id, title, pinned, provider_id, model_id, intelligence, created_at, updated_at)
+                 VALUES ({id}, {user_id}, {folder_id}, {title}, false, {provider_id}, {model_id}, {intelligence}, {now}, {now})
+                 ON CONFLICT (id) DO NOTHING"
+            )
+            .insert()
+            .await?;
 
-        Ok(Chat {
-            id,
-            user_id: user_id.to_owned(),
-            folder_id,
-            title,
-            pinned: false,
-            provider_id,
-            model_id,
-            intelligence,
-            created_at: now,
-            updated_at: now,
+            if inserted.rows_affected() == 0 {
+                return Err(AiGatewayError::InvalidRequest("chat ID already exists".into()).into());
+            }
+
+            Ok(Chat {
+                id,
+                user_id,
+                folder_id,
+                title,
+                pinned: false,
+                provider_id,
+                model_id,
+                intelligence,
+                created_at: now,
+                updated_at: now,
+            })
         })
+        .await
     }
 
     /// Finds a chat strictly scoped to `user_id`.
@@ -372,41 +403,60 @@ impl ChatRepository {
             .ok_or_else(|| AiGatewayError::NotFound("Chat".into()).into())
     }
 
-    /// Moves a chat into `folder_id` (or removes it from its folder when `None`), verifying both
-    /// chat and destination folder belong to `user_id`.
+    /// Moves a chat into `folder_id` (or removes it from its folder when `None`), atomically
+    /// verifying both chat and destination folder belong to `user_id` inside a transaction.
     pub async fn move_chat_to_folder(
         &self,
         chat_id: &str,
         user_id: &str,
         folder_id: Option<&str>,
     ) -> laravel::Result<Chat> {
-        let chat_id = validate_id("chat_id", chat_id)?;
-        let user_id = validate_user_id(user_id)?;
-
+        let chat_id = validate_id("chat_id", chat_id)?.to_owned();
+        let user_id = validate_user_id(user_id)?.to_owned();
         let validated_folder = match folder_id {
-            Some(fid) => {
-                let fid = validate_id("folder_id", fid)?;
-                self.assert_folder_owned(fid, user_id).await?;
-                Some(fid.to_owned())
-            }
+            Some(fid) => Some(validate_id("folder_id", fid)?.to_owned()),
             None => None,
         };
 
-        let now = laravel::now().timestamp();
-        let affected = db::query!(
-            "UPDATE chats SET folder_id = {validated_folder}, updated_at = {now}
-             WHERE id = {chat_id} AND user_id = {user_id}"
-        )
-        .update()
-        .await?;
+        db::transaction(async move |tx| {
+            if let Some(ref fid) = validated_folder {
+                let exists = db::query!(
+                    tx,
+                    "UPDATE chat_folders
+                     SET updated_at = updated_at
+                     WHERE id = {fid} AND user_id = {user_id}"
+                )
+                .update()
+                .await?;
+                if exists == 0 {
+                    return Err(AiGatewayError::NotFound("Chat folder".into()).into());
+                }
+            }
 
-        if affected == 0 {
-            return Err(AiGatewayError::NotFound("Chat".into()).into());
-        }
+            let now = laravel::now().timestamp();
+            let affected = db::query!(
+                tx,
+                "UPDATE chats SET folder_id = {validated_folder}, updated_at = {now}
+                 WHERE id = {chat_id} AND user_id = {user_id}"
+            )
+            .update()
+            .await?;
 
-        self.find_chat(chat_id, user_id)
+            if affected == 0 {
+                return Err(AiGatewayError::NotFound("Chat".into()).into());
+            }
+
+            db::query!(
+                tx,
+                "SELECT id, user_id, folder_id, title, pinned, provider_id, model_id, intelligence, created_at, updated_at
+                 FROM chats
+                 WHERE id = {chat_id} AND user_id = {user_id}"
+            )
+            .select_one_as::<Chat>()
             .await?
             .ok_or_else(|| AiGatewayError::NotFound("Chat".into()).into())
+        })
+        .await
     }
 
     /// Persists the active provider, model, and intelligence selection on a chat owned by `user_id`.
@@ -490,7 +540,7 @@ impl ChatRepository {
             "SELECT id, chat_id, role, parts, approval_metadata, created_at
              FROM chat_messages
              WHERE chat_id = {chat_id}
-             ORDER BY created_at ASC, id ASC"
+             ORDER BY sequence ASC, created_at ASC, id ASC"
         )
         .select_as::<ChatMessage>()
         .await
@@ -512,13 +562,14 @@ impl ChatRepository {
         let role = validate_role(&input.role)?.to_owned();
         let derived_title = (role == "user")
             .then(|| derive_chat_title(&extract_text_from_parts(&input.parts)));
-        let now = laravel::now().timestamp();
         let parts_json = DbJson(input.parts);
         let approval_json = input.approval_metadata.map(DbJson);
 
         db::transaction(async move |tx| {
             // Lock & verify the owned parent chat first inside the transaction so concurrent
-            // `delete_chat` cannot race and leave orphaned messages under a reusable chat ID.
+            // `delete_chat` cannot race and leave orphaned messages under a reusable chat ID,
+            // and message sequence allocation is strictly serialized per chat.
+            let now = laravel::now().timestamp();
             let chat_touched = db::query!(
                 tx,
                 "UPDATE chats SET updated_at = {now} WHERE id = {chat_id} AND user_id = {user_id}"
@@ -530,12 +581,21 @@ impl ChatRepository {
                 return Err(AiGatewayError::NotFound("Chat".into()).into());
             }
 
+            let next_sequence: i64 = db::query!(
+                tx,
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM chat_messages WHERE chat_id = {chat_id}"
+            )
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(1);
+
             // Guard `ON CONFLICT (id) DO UPDATE` with `WHERE chat_messages.chat_id = excluded.chat_id`
             // so concurrent upserts with colliding client message IDs can NEVER overwrite another chat.
+            // Existing `sequence` is preserved on updates so message order never shifts on edit.
             let inserted = db::query!(
                 tx,
-                "INSERT INTO chat_messages (id, chat_id, role, parts, approval_metadata, created_at)
-                 VALUES ({message_id}, {chat_id}, {role}, {parts_json}, {approval_json}, {now})
+                "INSERT INTO chat_messages (id, chat_id, role, parts, approval_metadata, sequence, created_at)
+                 VALUES ({message_id}, {chat_id}, {role}, {parts_json}, {approval_json}, {next_sequence}, {now})
                  ON CONFLICT (id)
                  DO UPDATE SET
                    parts = excluded.parts,
@@ -664,18 +724,6 @@ impl ChatRepository {
             .ok_or_else(|| AiGatewayError::NotFound("Chat message".into()).into())
         })
         .await
-    }
-
-    async fn assert_folder_owned(&self, folder_id: &str, user_id: &str) -> laravel::Result<()> {
-        let found: Option<String> = db::query!(
-            "SELECT id FROM chat_folders WHERE id = {folder_id} AND user_id = {user_id}"
-        )
-        .scalar()
-        .await?;
-        if found.is_none() {
-            return Err(AiGatewayError::NotFound("Chat folder".into()).into());
-        }
-        Ok(())
     }
 }
 
